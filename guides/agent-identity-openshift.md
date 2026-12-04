@@ -123,110 +123,20 @@ The edge-terminated Route uses the cluster's default ingress certificate, public
 
 Set up one realm with two clients, two realm roles, and a test user. The `openshell-cli` client is public, for humans: browser login through Authorization Code with S256 PKCE, loopback redirect for the CLI callback. The `openshell-ci` client is confidential with a service account, for CI: `client_credentials`, no browser. The roles `openshell-user` and `openshell-admin` are what the gateway's `userRole` and `adminRole` read from `realm_access.roles` later; the test user gets both. Both clients carry an audience mapper that adds `openshell-cli` to the token's `aud` — without it, Keycloak issues browser-flow tokens with `aud=account` and the gateway rejects them with `invalid token: InvalidAudience`.
 
-You can click all of this through the Keycloak admin console by hand, or run the script below. It fetches an admin token from the `master` realm with the initial admin credentials, creates everything in order, and ends by printing the CI client secret — that value is `OPENSHELL_OIDC_CLIENT_SECRET` when you register the gateway from CI:
+You can click all of this through the Keycloak admin console by hand, or run the helper, which creates everything in order and prints the CI client secret at the end — that value is `OPENSHELL_OIDC_CLIENT_SECRET` when you register the gateway from CI:
 
 ```shell
-DOMAIN=$(oc get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}')
-KC_URL="https://rhbk-rhbk.${DOMAIN}"
-KC_PASS=$(oc get secret rhbk-initial-admin -n rhbk -o jsonpath='{.data.password}' | base64 -d)
-
-KC_TOKEN=$(curl -s "${KC_URL}/realms/master/protocol/openid-connect/token" \
-  -d "client_id=admin-cli&grant_type=password&username=temp-admin&password=${KC_PASS}" \
-  | jq -r .access_token)
-
-curl -s -X POST "${KC_URL}/admin/realms" \
-  -H "Authorization: Bearer ${KC_TOKEN}" -H "Content-Type: application/json" \
-  -d '{"realm":"openshell","enabled":true}'
-
-curl -s -X POST "${KC_URL}/admin/realms/openshell/clients" \
-  -H "Authorization: Bearer ${KC_TOKEN}" -H "Content-Type: application/json" \
-  -d '{
-    "clientId": "openshell-cli",
-    "enabled": true,
-    "publicClient": true,
-    "standardFlowEnabled": true,
-    "directAccessGrantsEnabled": false,
-    "attributes": {"pkce.code.challenge.method": "S256"},
-    "redirectUris": ["http://127.0.0.1:*"],
-    "webOrigins": ["+"],
-    "protocolMappers": [
-      {
-        "name": "audience-openshell-cli",
-        "protocol": "openid-connect",
-        "protocolMapper": "oidc-audience-mapper",
-        "consentRequired": false,
-        "config": {
-          "included.client.audience": "openshell-cli",
-          "id.token.claim": "false",
-          "access.token.claim": "true"
-        }
-      }
-    ]
-  }'
-
-curl -s -X POST "${KC_URL}/admin/realms/openshell/clients" \
-  -H "Authorization: Bearer ${KC_TOKEN}" -H "Content-Type: application/json" \
-  -d '{
-    "clientId": "openshell-ci",
-    "enabled": true,
-    "publicClient": false,
-    "serviceAccountsEnabled": true,
-    "standardFlowEnabled": false,
-    "protocolMappers": [
-      {
-        "name": "audience-openshell-cli",
-        "protocol": "openid-connect",
-        "protocolMapper": "oidc-audience-mapper",
-        "consentRequired": false,
-        "config": {
-          "included.client.audience": "openshell-cli",
-          "id.token.claim": "false",
-          "access.token.claim": "true"
-        }
-      }
-    ]
-  }'
-
-curl -s -X POST "${KC_URL}/admin/realms/openshell/roles" \
-  -H "Authorization: Bearer ${KC_TOKEN}" -H "Content-Type: application/json" \
-  -d '{"name":"openshell-user"}'
-
-curl -s -X POST "${KC_URL}/admin/realms/openshell/roles" \
-  -H "Authorization: Bearer ${KC_TOKEN}" -H "Content-Type: application/json" \
-  -d '{"name":"openshell-admin"}'
-
-curl -s -X POST "${KC_URL}/admin/realms/openshell/users" \
-  -H "Authorization: Bearer ${KC_TOKEN}" -H "Content-Type: application/json" \
-  -d '{"username":"openshell-test","enabled":true,"credentials":[{"type":"password","value":"openshell-test","temporary":false}]}'
-
-USER_ID=$(curl -s "${KC_URL}/admin/realms/openshell/users?username=openshell-test" \
-  -H "Authorization: Bearer ${KC_TOKEN}" | jq -r '.[0].id')
-ROLES=$(curl -s "${KC_URL}/admin/realms/openshell/roles" \
-  -H "Authorization: Bearer ${KC_TOKEN}" \
-  | jq '[.[] | select(.name == "openshell-user" or .name == "openshell-admin")]')
-curl -s -X POST "${KC_URL}/admin/realms/openshell/users/${USER_ID}/role-mappings/realm" \
-  -H "Authorization: Bearer ${KC_TOKEN}" -H "Content-Type: application/json" \
-  -d "${ROLES}"
-
-CI_ID=$(curl -s "${KC_URL}/admin/realms/openshell/clients?clientId=openshell-ci" \
-  -H "Authorization: Bearer ${KC_TOKEN}" | jq -r '.[0].id')
-curl -s "${KC_URL}/admin/realms/openshell/clients/${CI_ID}/client-secret" \
-  -H "Authorization: Bearer ${KC_TOKEN}" | jq -r .value
+./scripts/setup-rhbk-realm.sh
 ```
 
-The admin token lives about a minute, long enough for the whole script. If it dies with `401 Unauthorized` partway, run the script again: everything created before the failure already exists, the repeats come back with errors, and the rest continues.
+The helper fetches its own admin token from the `master` realm and re-fetches it if it expires mid-run. It is safe to re-run: objects that already exist are skipped. It ends by checking that the realm's discovery document answers.
 
 For more than a couple of users, assign the roles to a realm group in RHBK instead of to each user.
-
-Check discovery answers before pointing the gateway at the realm:
-
-```shell
-curl --fail --silent "https://rhbk-rhbk.${DOMAIN}/realms/openshell/.well-known/openid-configuration"
-```
 
 ## Point the gateway at the issuer
 
 ```shell
+DOMAIN=$(oc get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}')
 RHBK_ISSUER="https://rhbk-rhbk.${DOMAIN}/realms/openshell"
 
 helm upgrade openshell oci://ghcr.io/nvidia/openshell/helm-chart \
