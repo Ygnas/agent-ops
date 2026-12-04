@@ -19,7 +19,7 @@ Sandbox workload
 
 Any OIDC issuer advertising S256 PKCE and `client_credentials` works; the examples use the Red Hat build of Keycloak (RHBK). The cluster's own OAuth server does not qualify: OpenShift OAuth has no `client_credentials` grant, and the Kubernetes OIDC discovery document has no token endpoint.
 
-Commands use the versions pinned by the getting-started guide: chart `0.1.7`, images `v0.1.7-rhaiv.0`.
+The last hop in the diagram, the exchange of a JWT-SVID for a short-lived provider token, is not in any released OpenShell version yet; it waits on an upstream change ([ai-openshell/openshell#5937](https://github.com/ai-openshell/openshell/pull/5937)). This guide takes the workload side as far as it goes today: registering the identities and proving the Workload API reaches the sandbox.
 
 ## Prerequisites
 
@@ -121,7 +121,9 @@ The edge-terminated Route uses the cluster's default ingress certificate, public
 
 ## Create the realm and clients
 
-Get an admin token from the `master` realm:
+Set up one realm with two clients, two realm roles, and a test user. The `openshell-cli` client is public, for humans: browser login through Authorization Code with S256 PKCE, loopback redirect for the CLI callback. The `openshell-ci` client is confidential with a service account, for CI: `client_credentials`, no browser. The roles `openshell-user` and `openshell-admin` are what the gateway's `userRole` and `adminRole` read from `realm_access.roles` later; the test user gets both. Both clients carry an audience mapper that adds `openshell-cli` to the token's `aud` — without it, Keycloak issues browser-flow tokens with `aud=account` and the gateway rejects them with `invalid token: InvalidAudience`.
+
+You can click all of this through the Keycloak admin console by hand, or run the script below. It fetches an admin token from the `master` realm with the initial admin credentials, creates everything in order, and ends by printing the CI client secret — that value is `OPENSHELL_OIDC_CLIENT_SECRET` when you register the gateway from CI:
 
 ```shell
 DOMAIN=$(oc get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}')
@@ -131,21 +133,11 @@ KC_PASS=$(oc get secret rhbk-initial-admin -n rhbk -o jsonpath='{.data.password}
 KC_TOKEN=$(curl -s "${KC_URL}/realms/master/protocol/openid-connect/token" \
   -d "client_id=admin-cli&grant_type=password&username=temp-admin&password=${KC_PASS}" \
   | jq -r .access_token)
-```
 
-The admin token is short-lived, around a minute. If a call returns `401 Unauthorized`, re-run this block to mint a fresh token; everything before the failure has already been applied. A stale token cascades confusingly: failed lookups make `jq` print `Cannot index object with number`, an empty `USER_ID` turns the role-mapping URL into `users//role-mappings` and the server answers `missingNormalization`.
-
-Create the `openshell` realm:
-
-```shell
 curl -s -X POST "${KC_URL}/admin/realms" \
   -H "Authorization: Bearer ${KC_TOKEN}" -H "Content-Type: application/json" \
   -d '{"realm":"openshell","enabled":true}'
-```
 
-Create the public client for humans. Authorization Code flow with S256 PKCE, loopback redirect for the CLI callback:
-
-```shell
 curl -s -X POST "${KC_URL}/admin/realms/openshell/clients" \
   -H "Authorization: Bearer ${KC_TOKEN}" -H "Content-Type: application/json" \
   -d '{
@@ -171,13 +163,7 @@ curl -s -X POST "${KC_URL}/admin/realms/openshell/clients" \
       }
     ]
   }'
-```
 
-Without the audience mapper, Keycloak issues browser-flow tokens with `aud=account`, and the gateway rejects them: `invalid token: InvalidAudience`.
-
-Create the confidential CI client with a service account. The audience mapper makes its tokens carry `aud=openshell-cli`, so one gateway audience covers both clients:
-
-```shell
 curl -s -X POST "${KC_URL}/admin/realms/openshell/clients" \
   -H "Authorization: Bearer ${KC_TOKEN}" -H "Content-Type: application/json" \
   -d '{
@@ -200,11 +186,7 @@ curl -s -X POST "${KC_URL}/admin/realms/openshell/clients" \
       }
     ]
   }'
-```
 
-Create two realm roles and a test user for the browser login. The gateway's Helm configuration reads these role names from the token's `realm_access.roles` claim: `openshell-admin` makes a user a platform admin, `openshell-user` a standard user:
-
-```shell
 curl -s -X POST "${KC_URL}/admin/realms/openshell/roles" \
   -H "Authorization: Bearer ${KC_TOKEN}" -H "Content-Type: application/json" \
   -d '{"name":"openshell-user"}'
@@ -225,20 +207,18 @@ ROLES=$(curl -s "${KC_URL}/admin/realms/openshell/roles" \
 curl -s -X POST "${KC_URL}/admin/realms/openshell/users/${USER_ID}/role-mappings/realm" \
   -H "Authorization: Bearer ${KC_TOKEN}" -H "Content-Type: application/json" \
   -d "${ROLES}"
-```
 
-For more than a couple of users, assign the roles to a realm group in RHBK instead of to each user.
-
-Retrieve the CI client secret when you need `OPENSHELL_OIDC_CLIENT_SECRET`:
-
-```shell
 CI_ID=$(curl -s "${KC_URL}/admin/realms/openshell/clients?clientId=openshell-ci" \
   -H "Authorization: Bearer ${KC_TOKEN}" | jq -r '.[0].id')
 curl -s "${KC_URL}/admin/realms/openshell/clients/${CI_ID}/client-secret" \
   -H "Authorization: Bearer ${KC_TOKEN}" | jq -r .value
 ```
 
-Check discovery before pointing the gateway at it:
+The admin token lives about a minute, long enough for the whole script. If it dies with `401 Unauthorized` partway, run the script again: everything created before the failure already exists, the repeats come back with errors, and the rest continues.
+
+For more than a couple of users, assign the roles to a realm group in RHBK instead of to each user.
+
+Check discovery answers before pointing the gateway at the realm:
 
 ```shell
 curl --fail --silent "https://rhbk-rhbk.${DOMAIN}/realms/openshell/.well-known/openid-configuration"
@@ -264,6 +244,8 @@ helm upgrade openshell oci://ghcr.io/nvidia/openshell/helm-chart \
 ```
 
 Both `server.tls.enableMtls=false` and an empty `clientCaSecretName` are required for HTTPS without client certificates. Keep the passthrough Route and server certificate from the getting-started guide. `adminRole` and `userRole` map the realm roles to gateway access; without them, no authenticated user can administer workspaces, and the first login dead-ends at workspace membership.
+
+The gateway validates RS256 signatures only. RHBK signs realm tokens with RS256 by default, so this needs nothing from you.
 
 ## Log in from the CLI
 
@@ -296,6 +278,8 @@ openshell gateway login openshift-demo
 openshell gateway select openshift-demo
 openshell status
 ```
+
+If a command answers `Unknown gateway` on a gateway that `openshell gateway list` shows, run it again — the CLI occasionally fails to resolve a registration that exists.
 
 `gateway add` opens a browser and completes the OIDC login as part of registration. Sign in as the test user created earlier: `openshell-test` / `openshell-test`. `gateway login` repeats the browser flow later, when the stored token expires. For CI, export `OPENSHELL_OIDC_CLIENT_SECRET` with the `openshell-ci` secret and register the same way; no browser appears.
 
@@ -363,6 +347,8 @@ EOF
 
 `className: spire-spire` is required: the chart's controller-manager only reconciles registrations with that class, and silently ignores the resource without it. Each supervisor gets a distinct SPIFFE ID from its sandbox ID. Set `ttl` on the entry; the created entry reports a 300 second X509-SVID TTL. The `jwtTTL` field did not map on this install (the entry reports `JWT-SVID TTL: default`), and the zero JWT-TTL failure seen on earlier builds did not reproduce. If JWT-SVID requests fail with `PermissionDenied: no identity issued`, check the entry's JWT TTL first. Keep the selector narrow; a broad one issues identities to pods you did not intend.
 
+The chart also installs a fallback registration, `spire-spire-default`, which matches every pod outside the SPIRE namespaces and issues service-account identities of the form `spiffe://<trust-domain>/ns/<namespace>/sa/<service-account>`. It steps aside whenever `openshell-sandboxes` matches a pod, so a wrong selector fails silently rather than loudly: a supervisor whose labels stop matching gets the fallback identity instead of its sandbox-scoped one. If `entry show` ever answers with a `sa/`-shaped SPIFFE ID for a supervisor, compare the pod labels against the selector above first.
+
 ## Enable the SPIFFE mount on the gateway
 
 ```shell
@@ -375,6 +361,17 @@ helm upgrade openshell oci://ghcr.io/nvidia/openshell/helm-chart \
 ```
 
 Check that the SPIRE CSI socket path in your cluster is `/spiffe-workload-api/spire-agent.sock` before running this.
+
+The upgrade restarts the gateway. Once it is running again, check that the socket landed in the gateway pod, `openshell-0` on this chart, and that the configuration points at it:
+
+```shell
+oc -n openshell exec openshell-0 -- ls -l /spiffe-workload-api/
+
+oc -n openshell exec openshell-0 -- \
+  grep provider_spiffe_workload_api_socket_path /etc/openshell/gateway.toml
+```
+
+Expect `spire-agent.sock` in the directory, and `provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.sock"` from the grep.
 
 ## Verify a sandbox
 
@@ -416,17 +413,6 @@ oc -n openshell get pod "$SUPERVISOR_POD" -o jsonpath='{.metadata.uid}{"\n"}'
 The upstream `ghcr.io/spiffe/spire-server` image is distroless with the binary at `/opt/spire/bin/spire-server`; adjust the path if your SPIRE install differs.
 
 Do not patch CSI volumes into the `Sandbox` custom resource to work around a missing mount. OpenShell treats that as an unsupported external attachment and can reject the sandbox. Recreate the sandbox instead.
-
-## Troubleshooting
-
-- **`Unknown gateway` on a gateway that is registered and selected.** The CLI occasionally fails to resolve a registration that exists; `openshell gateway list` shows it. Retry the command, it succeeds on the second attempt.
-- **OIDC discovery issuer mismatch (`http://` vs `https://`).** The Keycloak CR's hostname must be the full `https://` URL; see the note in "Create the Keycloak instance".
-- **`invalid peer certificate: UnknownIssuer`.** The chart's private CA is missing from the registration; see the CA step in "Log in from the CLI".
-
-## Known limitations
-
-- The gateway validates RS256 only. RHBK signs realm tokens with RS256 by default, so this is not a problem in practice.
-- The combined gateway topology predates the gateway-owned SPIFFE Broker API used by shared supervisors.
 
 ## Cleanup
 
