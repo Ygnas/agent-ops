@@ -26,7 +26,7 @@ The last hop in the diagram, the exchange of a JWT-SVID for a short-lived provid
 - The [getting-started guide](getting-started-openshell-openshift.md) completed through its status check.
 - OpenShift 4.21 or later, with cluster-admin access.
 - Permission to install operators from the Red Hat Operators catalog.
-- The `jq` command-line tool, for the Keycloak Admin API calls.
+- The `jq` command-line tool, used by the realm setup helper.
 - A test cluster and test credentials. Do not reuse production secrets.
 
 Run all commands from your local machine, from a checkout of this repository.
@@ -111,11 +111,7 @@ oc wait --for=condition=Ready keycloak/rhbk -n rhbk --timeout=600s
 
 The hostname is a full `https://` URL on purpose. The instance serves plain HTTP behind the edge-terminated Route, and without the scheme in the hostname, discovery advertises an `http://` issuer, which the OpenShell CLI rejects as a mismatch.
 
-Get the initial admin credentials from the Secret the operator created:
-
-```shell
-oc get secrets -n rhbk | grep admin
-```
+The operator writes the initial admin credentials to the `rhbk-initial-admin` Secret; the setup helper in the next section reads them on its own.
 
 The edge-terminated Route uses the cluster's default ingress certificate, publicly signed on ROSA, so no extra CA is needed. With a custom ingress CA, put the chain in a ConfigMap under `ca.crt` and add `server.oidc.caConfigMapName` below.
 
@@ -150,7 +146,8 @@ helm upgrade openshell oci://ghcr.io/nvidia/openshell/helm-chart \
   --set server.oidc.audience=openshell-cli \
   --set server.oidc.rolesClaim=realm_access.roles \
   --set server.oidc.adminRole=openshell-admin \
-  --set server.oidc.userRole=openshell-user
+  --set server.oidc.userRole=openshell-user \
+  --wait --timeout 5m
 ```
 
 Both `server.tls.enableMtls=false` and an empty `clientCaSecretName` are required for HTTPS without client certificates. Keep the passthrough Route and server certificate from the getting-started guide. `adminRole` and `userRole` map the realm roles to gateway access; without them, no authenticated user can administer workspaces, and the first login dead-ends at workspace membership.
@@ -159,7 +156,7 @@ The gateway validates RS256 signatures only. RHBK signs realm tokens with RS256 
 
 ## Log in from the CLI
 
-Register the gateway under a new name. The getting-started guide already registered `openshift` for mTLS, and `gateway add` does not overwrite existing names:
+Register the gateway under a new name. The getting-started guide already registered `openshift` for mTLS, and `gateway add` does not overwrite existing names. The old registration stops working here — with the gateway requiring OIDC, its client certificate no longer authenticates anyone — so this guide registers a new one:
 
 ```shell
 ROUTE_HOST="openshell-openshell.${DOMAIN}"
@@ -191,7 +188,11 @@ openshell status
 
 If a command answers `Unknown gateway` on a gateway that `openshell gateway list` shows, run it again — the CLI occasionally fails to resolve a registration that exists.
 
+`openshell status` can report `Authenticated (OIDC; authorization denied)` for a user who holds only `openshell-user`: the status probe calls an administrator-only method. The login itself is fine — `openshell whoami --output json` shows the real identity.
+
 `gateway add` opens a browser and completes the OIDC login as part of registration. Sign in as the test user created earlier: `openshell-test` / `openshell-test`. `gateway login` repeats the browser flow later, when the stored token expires. For CI, export `OPENSHELL_OIDC_CLIENT_SECRET` with the `openshell-ci` secret and register the same way; no browser appears.
+
+On a machine without a browser, set `OPENSHELL_NO_BROWSER=1` before `gateway add` or `gateway login`: the CLI switches to the Device Authorization Grant, prints a code and a URL, and waits for you to approve the login from anywhere. The setup helper enables the grant on the `openshell-cli` client.
 
 With the admin and user roles configured, protected calls like `openshell sandbox list` can work immediately. If you do see `not a member of workspace 'default'`, the error message names your subject ID and the exact command, and the admin role lets you resolve it yourself:
 
@@ -230,6 +231,12 @@ oc get pods -n spire
 
 Expect the server, agents, CSI driver, and OIDC discovery provider Running.
 
+```shell
+oc get csidriver csi.spiffe.io
+```
+
+The CSI driver must be registered under this name: the gateway and the supervisors mount the Workload API socket through it.
+
 ## Register the supervisor identities
 
 The registration selects supervisor pods by their `openshell.ai/boundary-role=supervisor` and `openshell.ai/managed-by=openshell` labels, and builds the identity from the `openshell.ai/sandbox-id` label. Supervisor pods on this chart carry exactly these labels. If your install labels them differently, adjust the selector to match what `oc -n openshell get pods --show-labels` shows.
@@ -267,7 +274,8 @@ helm upgrade openshell oci://ghcr.io/nvidia/openshell/helm-chart \
   --namespace openshell \
   --reuse-values \
   --set server.providerTokenGrants.spiffe.enabled=true \
-  --set server.providerTokenGrants.spiffe.workloadApiSocketPath=/spiffe-workload-api/spire-agent.sock
+  --set server.providerTokenGrants.spiffe.workloadApiSocketPath=/spiffe-workload-api/spire-agent.sock \
+  --wait --timeout 5m
 ```
 
 Check that the SPIRE CSI socket path in your cluster is `/spiffe-workload-api/spire-agent.sock` before running this.
@@ -332,4 +340,12 @@ helm uninstall spire-crds -n spire
 oc delete ns spire rhbk
 ```
 
-Remove the test sandbox and provider through the CLI. Leave the Agent Sandbox operator and its CRDs alone.
+Remove the test sandbox and provider through the CLI. The `openshift-demo` registration and its CA file live under `${XDG_CONFIG_HOME:-$HOME/.config}/openshell/gateways/openshift-demo` on your machine; delete that directory when you are done with it. Leave the Agent Sandbox operator and its CRDs alone.
+
+## References
+
+- [OpenShell access control](https://docs.nvidia.com/openshell/latest/kubernetes/access-control)
+- [OpenShell gateway authentication](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/authentication)
+- [OpenShell workspaces](https://docs.nvidia.com/openshell/latest/how-it-works/workspaces)
+- [Keycloak Server Administration Guide](https://www.keycloak.org/docs/latest/server_admin/)
+- [SPIFFE and SPIRE documentation](https://spiffe.io/docs/)

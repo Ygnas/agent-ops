@@ -2,7 +2,8 @@
 # Create the Keycloak realm and clients used by the agent identity guide.
 #
 # Creates the "openshell" realm with the openshell-cli client (public,
-# browser login with S256 PKCE) and the openshell-ci client (confidential,
+# browser login with S256 PKCE, Device Authorization Grant for machines
+# without a browser) and the openshell-ci client (confidential,
 # client_credentials for CI), the openshell-user and openshell-admin realm
 # roles, and the openshell-test user holding both roles. Prints the CI
 # client secret at the end.
@@ -71,7 +72,7 @@ CLI_CLIENT='{
   "publicClient": true,
   "standardFlowEnabled": true,
   "directAccessGrantsEnabled": false,
-  "attributes": {"pkce.code.challenge.method": "S256"},
+  "attributes": {"pkce.code.challenge.method": "S256", "oauth2.device.authorization.grant.enabled": "true"},
   "redirectUris": ["http://127.0.0.1:*"],
   "webOrigins": ["+"],
   "protocolMappers": [
