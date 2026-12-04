@@ -1,13 +1,11 @@
 # Agent identity with OpenShell on OpenShift
 
-> **Midstream Documentation**
->
-> Experimental, do not use in production. This guide continues [Get started with OpenShell on OpenShift](getting-started-openshell-openshift.md). Finish that guide first.
+> **Midstream documentation.** Experimental, do not use in production.
 
-The getting-started guide leaves the gateway on mTLS with client certificates. This guide replaces that with OIDC login and adds a SPIFFE layer so sandbox workloads can prove their identity to external services:
+[Get started with OpenShell on OpenShift](getting-started-openshell-openshift.md) leaves the gateway on mTLS with client certificates. This guide replaces that with OIDC login and adds a SPIFFE layer so sandbox workloads can prove their identity to external services:
 
 ```text
-Human or CI client
+User or CI client
   └─ OIDC issuer → OIDC token → OpenShell gateway
 
 Sandbox supervisor
@@ -17,19 +15,25 @@ Sandbox workload
   └─ SPIRE Workload API → JWT-SVID → token exchange → short-lived provider token
 ```
 
-Any OIDC issuer advertising S256 PKCE and `client_credentials` works; the examples use the Red Hat build of Keycloak (RHBK). The cluster's own OAuth server does not qualify: OpenShift OAuth has no `client_credentials` grant, and the Kubernetes OIDC discovery document has no token endpoint.
+Any OIDC issuer works if it advertises S256 PKCE and `client_credentials` and signs tokens with RS256, which is all the gateway accepts. The examples use the Red Hat build of Keycloak (RHBK). The cluster's own OAuth server does not qualify: OpenShift OAuth has no `client_credentials` grant, and the Kubernetes OIDC discovery document has no token endpoint.
 
-The last hop in the diagram, the exchange of a JWT-SVID for a short-lived provider token, is not in any released OpenShell version yet; it waits on an upstream change ([ai-openshell/openshell#5937](https://github.com/ai-openshell/openshell/pull/5937)). This guide takes the workload side as far as it goes today: registering the identities and proving the Workload API reaches the sandbox.
+That last hop, trading a JWT-SVID for a short-lived provider token, is not in a released OpenShell version yet. So this guide goes as far as it can today: registering the identities and proving the Workload API reaches the sandbox.
 
 ## Prerequisites
 
 - The [getting-started guide](getting-started-openshell-openshift.md) completed through its status check.
-- OpenShift 4.21 or later, with cluster-admin access.
+- OpenShift 4.21 or later, with cluster-admin access. Validated on ROSA with OpenShift 4.21.4 and OpenShell chart 0.1.7.
 - Permission to install operators from the Red Hat Operators catalog.
 - The `jq` command-line tool, used by the realm setup helper.
 - A test cluster and test credentials. Do not reuse production secrets.
 
-Run all commands from your local machine, from a checkout of this repository.
+Run all commands from a checkout of this repository on your local machine. Later sections reuse these variables, so set them in the shell you are working in:
+
+```shell
+DOMAIN=$(oc get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}')
+RHBK_ISSUER="https://rhbk-rhbk.${DOMAIN}/realms/openshell"
+ROUTE_HOST="openshell-openshell.${DOMAIN}"
+```
 
 ## Install the RHBK operator
 
@@ -68,7 +72,7 @@ Expect the `rhbk-operator` CSV in `Succeeded`. The channel is rolling, so the pa
 
 ## Create the Keycloak instance
 
-Keycloak needs an external database and hostname. Do not use `dev-file`; it does not survive pod restarts. Deploy the repository's PostgreSQL manifest in `rhbk`, the same one the getting-started guide uses for its optional external database:
+Keycloak needs an external database and a hostname. Do not use `dev-file`; it does not survive pod restarts. Deploy the repository's PostgreSQL manifest into `rhbk`:
 
 ```shell
 sed 's/namespace: openshell/namespace: rhbk/g' common/postgresql.yaml | oc apply -f -
@@ -78,8 +82,6 @@ oc rollout status deployment/postgresql -n rhbk --timeout=180s
 Then create the Keycloak instance pointing at it:
 
 ```shell
-DOMAIN=$(oc get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}')
-
 oc apply -f - <<EOF
 apiVersion: k8s.keycloak.org/v2beta1
 kind: Keycloak
@@ -111,30 +113,32 @@ oc wait --for=condition=Ready keycloak/rhbk -n rhbk --timeout=600s
 
 The hostname is a full `https://` URL on purpose. The instance serves plain HTTP behind the edge-terminated Route, and without the scheme in the hostname, discovery advertises an `http://` issuer, which the OpenShell CLI rejects as a mismatch.
 
-The operator writes the initial admin credentials to the `rhbk-initial-admin` Secret; the setup helper in the next section reads them on its own.
-
-The edge-terminated Route uses the cluster's default ingress certificate, publicly signed on ROSA, so no extra CA is needed. With a custom ingress CA, put the chain in a ConfigMap under `ca.crt` and add `server.oidc.caConfigMapName` below.
+That Route uses the cluster's default ingress certificate. A publicly signed one, as on ROSA, needs nothing more. If yours is self-signed or privately signed, the gateway will not trust the issuer: put the CA chain in a ConfigMap under `ca.crt` and add `server.oidc.caConfigMapName` to the Helm command two sections down.
 
 ## Create the realm and clients
 
-Set up one realm with two clients, two realm roles, and a test user. The `openshell-cli` client is public, for humans: browser login through Authorization Code with S256 PKCE, loopback redirect for the CLI callback. The `openshell-ci` client is confidential with a service account, for CI: `client_credentials`, no browser. The roles `openshell-user` and `openshell-admin` are what the gateway's `userRole` and `adminRole` read from `realm_access.roles` later; the test user gets both. Both clients carry an audience mapper that adds `openshell-cli` to the token's `aud` — without it, Keycloak issues browser-flow tokens with `aud=account` and the gateway rejects them with `invalid token: InvalidAudience`.
+The `openshell` realm holds two clients:
 
-You can click all of this through the Keycloak admin console by hand, or run the helper, which creates everything in order and prints the CI client secret at the end — that value is `OPENSHELL_OIDC_CLIENT_SECRET` when you register the gateway from CI:
+| Client | Type | Flow | For |
+|---|---|---|---|
+| `openshell-cli` | public | Authorization Code with S256 PKCE, loopback redirect for the CLI callback | users logging in from a browser |
+| `openshell-ci` | confidential, with a service account | `client_credentials` | CI, no browser |
+
+Plus two realm roles, `openshell-user` and `openshell-admin`, which the gateway later reads from `realm_access.roles`, and a test user holding both.
+
+Both clients also need an audience mapper that adds `openshell-cli` to the token's `aud`. Without it Keycloak issues browser-flow tokens with `aud=account`, and the gateway rejects them with `invalid token: InvalidAudience`.
+
+Click this through the Keycloak admin console, or run the helper:
 
 ```shell
 ./scripts/setup-rhbk-realm.sh
 ```
 
-The helper fetches its own admin token from the `master` realm and re-fetches it if it expires mid-run. It is safe to re-run: objects that already exist are skipped. It ends by checking that the realm's discovery document answers.
-
-For more than a couple of users, assign the roles to a realm group in RHBK instead of to each user.
+The helper takes its admin credentials from the operator-generated `rhbk-initial-admin` Secret, skips objects that already exist so it is safe to re-run, and finishes by checking that the realm's discovery document answers. The CI client secret it prints at the end is `OPENSHELL_OIDC_CLIENT_SECRET`.
 
 ## Point the gateway at the issuer
 
 ```shell
-DOMAIN=$(oc get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}')
-RHBK_ISSUER="https://rhbk-rhbk.${DOMAIN}/realms/openshell"
-
 helm upgrade openshell oci://ghcr.io/nvidia/openshell/helm-chart \
   --version 0.1.7 \
   --namespace openshell \
@@ -152,15 +156,13 @@ helm upgrade openshell oci://ghcr.io/nvidia/openshell/helm-chart \
 
 Both `server.tls.enableMtls=false` and an empty `clientCaSecretName` are required for HTTPS without client certificates. Keep the passthrough Route and server certificate from the getting-started guide. `adminRole` and `userRole` map the realm roles to gateway access; without them, no authenticated user can administer workspaces, and the first login dead-ends at workspace membership.
 
-The gateway validates RS256 signatures only. RHBK signs realm tokens with RS256 by default, so this needs nothing from you.
-
 ## Log in from the CLI
 
-Register the gateway under a new name. The getting-started guide already registered `openshift` for mTLS, and `gateway add` does not overwrite existing names. The old registration stops working here — with the gateway requiring OIDC, its client certificate no longer authenticates anyone — so this guide registers a new one:
+Register the gateway under a new name. `gateway add` will not overwrite the `openshift` registration the getting-started guide made, and that one stops working here anyway: now that the gateway requires OIDC, its client certificate authenticates nobody.
+
+`gateway add` completes the OIDC login as part of registration, so this command opens a browser straight away. Sign in as the test user the helper created: `openshell-test` / `openshell-test`.
 
 ```shell
-ROUTE_HOST="openshell-openshell.${DOMAIN}"
-
 openshell gateway add "https://${ROUTE_HOST}" \
   --name openshift-demo \
   --oidc-issuer "${RHBK_ISSUER}" \
@@ -178,34 +180,35 @@ oc -n openshell get secret openshell-client-tls \
   > "${XDG_CONFIG_HOME:-$HOME/.config}/openshell/gateways/openshift-demo/mtls/ca.crt"
 ```
 
-Then log in and verify:
+Then select the gateway and check the login:
 
 ```shell
-openshell gateway login openshift-demo
 openshell gateway select openshift-demo
 openshell status
 ```
 
-If a command answers `Unknown gateway` on a gateway that `openshell gateway list` shows, run it again — the CLI occasionally fails to resolve a registration that exists.
+`openshell gateway login openshift-demo` repeats the browser flow later, when the stored token expires. With both roles assigned, protected calls like `openshell sandbox list` work right away.
 
-`openshell status` can report `Authenticated (OIDC; authorization denied)` for a user who holds only `openshell-user`: the status probe calls an administrator-only method. The login itself is fine — `openshell whoami --output json` shows the real identity.
+From CI, export `OPENSHELL_OIDC_CLIENT_SECRET` with the `openshell-ci` secret the helper printed and register the same way; no browser appears.
 
-`gateway add` opens a browser and completes the OIDC login as part of registration. Sign in as the test user created earlier: `openshell-test` / `openshell-test`. `gateway login` repeats the browser flow later, when the stored token expires. For CI, export `OPENSHELL_OIDC_CLIENT_SECRET` with the `openshell-ci` secret and register the same way; no browser appears.
+On a machine without a browser, set `OPENSHELL_NO_BROWSER=1` before `gateway add` or `gateway login`. The CLI switches to the Device Authorization Grant, prints a code and a URL, and waits for you to approve the login from anywhere. The helper enables that grant on the `openshell-cli` client.
 
-On a machine without a browser, set `OPENSHELL_NO_BROWSER=1` before `gateway add` or `gateway login`: the CLI switches to the Device Authorization Grant, prints a code and a URL, and waits for you to approve the login from anywhere. The setup helper enables the grant on the `openshell-cli` client.
+### If it doesn't work
 
-With the admin and user roles configured, protected calls like `openshell sandbox list` can work immediately. If you do see `not a member of workspace 'default'`, the error message names your subject ID and the exact command, and the admin role lets you resolve it yourself:
+`Unknown gateway` on a gateway that `openshell gateway list` shows: run the command again.
+
+`Authenticated (OIDC; authorization denied)` from `openshell status`: expected for a user who holds only `openshell-user`, because the status probe calls an administrator-only method. The login itself is fine — `openshell whoami --output json` shows the real identity.
+
+`not a member of workspace 'default'`: the error names your subject ID and the command that fixes it, and the admin role lets you run it yourself. Membership is per user, so an admin repeats this for each one.
 
 ```shell
 openshell workspace member add --workspace 'default' \
   --subject '<subject-id-from-the-error>' --role user
 ```
 
-Workspace membership is per user: an admin runs this once for each user.
-
 ## Install SPIRE and the CSI driver
 
-Skip this section if SPIRE already runs on the cluster, ZTWIM on RHOAI for example.
+Skip this section if SPIRE already runs on the cluster.
 
 ```shell
 helm repo add spiffe https://spiffe.github.io/helm-charts-hardened
@@ -223,23 +226,20 @@ helm install spire spiffe/spire --version 0.29.0 -n spire \
   --set global.spire.trustDomain=openshell.local
 ```
 
-Install the CRDs chart first, then label the namespace before the server chart: the CSI driver needs privileged pod security, and the chart does not set the labels itself. Without them, admission rejects the install. `global.openshift=true` adds the `container_file_t` socket relabel init container OpenShift requires. A release stuck in `pending-upgrade`, or a `failed` release from a rejected install, recovers with `helm uninstall spire -n spire --no-hooks --wait` and a retry.
+Order matters: CRDs chart first, then the namespace labels, then the server chart. The CSI driver needs privileged pod security and the chart does not set the labels itself, so admission rejects the install without them. `global.openshift=true` adds the `container_file_t` socket relabel init container OpenShift requires.
 
 ```shell
 oc get pods -n spire
-```
-
-Expect the server, agents, CSI driver, and OIDC discovery provider Running.
-
-```shell
 oc get csidriver csi.spiffe.io
 ```
 
-The CSI driver must be registered under this name: the gateway and the supervisors mount the Workload API socket through it.
+Expect the server, agents, CSI driver, and OIDC discovery provider Running. The CSI driver must be registered under exactly that name: the gateway and the supervisors mount the Workload API socket through it.
 
 ## Register the supervisor identities
 
-The registration selects supervisor pods by their `openshell.ai/boundary-role=supervisor` and `openshell.ai/managed-by=openshell` labels, and builds the identity from the `openshell.ai/sandbox-id` label. Supervisor pods on this chart carry exactly these labels. If your install labels them differently, adjust the selector to match what `oc -n openshell get pods --show-labels` shows.
+This registration picks out supervisor pods by their `openshell.ai/boundary-role=supervisor` and `openshell.ai/managed-by=openshell` labels, and gives each a SPIFFE ID of the form `spiffe://<trust-domain>/openshell/sandbox/<namespace>.<pod-name>.<sandbox-id>`. If your install labels supervisors differently, match the selector to what `oc -n openshell get pods --show-labels` shows for a running sandbox.
+
+Namespace and pod name come from the pod itself; only the sandbox ID comes from a label. An ID built from the sandbox ID alone would be spoofable, since any pod copying the `openshell.ai/sandbox-id` label would get the same identity. The pod name binds it to one real pod.
 
 ```shell
 oc apply -f - <<'EOF'
@@ -256,15 +256,17 @@ spec:
     matchLabels:
       openshell.ai/boundary-role: supervisor
       openshell.ai/managed-by: openshell
-  spiffeIDTemplate: 'spiffe://{{ .TrustDomain }}/ns/{{ .PodMeta.Namespace }}/sandbox/{{ index .PodMeta.Labels "openshell.ai/sandbox-id" }}/supervisor'
+  spiffeIDTemplate: 'spiffe://{{ .TrustDomain }}/openshell/sandbox/{{ .PodMeta.Namespace }}.{{ .PodMeta.Name }}.{{ index .PodMeta.Labels "openshell.ai/sandbox-id" }}'
   ttl: 5m
   jwtTTL: 5m
 EOF
 ```
 
-`className: spire-spire` is required: the chart's controller-manager only reconciles registrations with that class, and silently ignores the resource without it. Each supervisor gets a distinct SPIFFE ID from its sandbox ID. Set `ttl` on the entry; the created entry reports a 300 second X509-SVID TTL. The `jwtTTL` field did not map on this install (the entry reports `JWT-SVID TTL: default`), and the zero JWT-TTL failure seen on earlier builds did not reproduce. If JWT-SVID requests fail with `PermissionDenied: no identity issued`, check the entry's JWT TTL first. Keep the selector narrow; a broad one issues identities to pods you did not intend.
+`className: spire-spire` is required. The chart's controller-manager only reconciles registrations carrying that class and silently ignores the resource without it.
 
-The chart also installs a fallback registration, `spire-spire-default`, which matches every pod outside the SPIRE namespaces and issues service-account identities of the form `spiffe://<trust-domain>/ns/<namespace>/sa/<service-account>`. It steps aside whenever `openshell-sandboxes` matches a pod, so a wrong selector fails silently rather than loudly: a supervisor whose labels stop matching gets the fallback identity instead of its sandbox-scoped one. If `entry show` ever answers with a `sa/`-shaped SPIFFE ID for a supervisor, compare the pod labels against the selector above first.
+`ttl` takes effect, but `jwtTTL` may not: the created entry can still report `JWT-SVID TTL: default`. If JWT-SVID requests fail with `PermissionDenied: no identity issued`, check the entry's JWT TTL first.
+
+Keep the selector narrow; a broad one issues identities to pods you did not intend. A selector that is wrong fails quietly, because the chart installs a fallback registration, `spire-spire-default`, that catches any pod `openshell-sandboxes` misses and gives it a service-account identity shaped like `spiffe://<trust-domain>/ns/<namespace>/sa/<service-account>`. So if `entry show` answers with a `sa/`-shaped SPIFFE ID for a supervisor, compare its labels against the selector above.
 
 ## Enable the SPIFFE mount on the gateway
 
@@ -278,8 +280,6 @@ helm upgrade openshell oci://ghcr.io/nvidia/openshell/helm-chart \
   --wait --timeout 5m
 ```
 
-Check that the SPIRE CSI socket path in your cluster is `/spiffe-workload-api/spire-agent.sock` before running this.
-
 The upgrade restarts the gateway. Once it is running again, check that the socket landed in the gateway pod, `openshell-0` on this chart, and that the configuration points at it:
 
 ```shell
@@ -289,7 +289,7 @@ oc -n openshell exec openshell-0 -- \
   grep provider_spiffe_workload_api_socket_path /etc/openshell/gateway.toml
 ```
 
-Expect `spire-agent.sock` in the directory, and `provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.sock"` from the grep.
+Expect `spire-agent.sock` in the directory, and `provider_spiffe_workload_api_socket_path = "/spiffe-workload-api/spire-agent.sock"` from the grep. If the directory is empty, your SPIRE install puts the CSI socket somewhere else; find the real path and re-run the upgrade with it.
 
 ## Verify a sandbox
 
@@ -299,7 +299,7 @@ Create the sandbox after enabling SPIFFE; supervisors created earlier do not rec
 openshell sandbox create --name spiffe-test
 ```
 
-Find the supervisor pod by its label and check the socket. The supervisor is the pod labeled `openshell.ai/boundary-role=supervisor`:
+Find the supervisor pod by its label and check that the socket reached it too:
 
 ```shell
 SUPERVISOR_POD=$(oc -n openshell get pods -l openshell.ai/boundary-role=supervisor \
@@ -309,43 +309,40 @@ echo "$SUPERVISOR_POD"
 oc -n openshell exec "$SUPERVISOR_POD" -- ls -l /spiffe-workload-api/
 ```
 
-Expect `spire-agent.sock`. The supervisor should also carry the socket path in an environment variable:
+The supervisor should also carry the socket path in an environment variable:
 
 ```shell
 oc -n openshell get pod "$SUPERVISOR_POD" -o json | \
   jq '[.spec.containers[].env[]? | select(.name == "OPENSHELL_PROVIDER_SPIFFE_WORKLOAD_API_SOCKET")]'
 ```
 
-And the SPIRE server should hold a registration whose `k8s:pod-uid` selector matches the pod UID:
+And the SPIRE server should hold a registration for that pod, with a `k8s:pod-uid` selector equal to the UID the last command prints:
 
 ```shell
 SANDBOX_ID=$(oc -n openshell get pod "$SUPERVISOR_POD" \
   -o jsonpath='{.metadata.labels.openshell\.ai/sandbox-id}')
 
 oc -n spire exec spire-server-0 -c spire-server -- \
-  /opt/spire/bin/spire-server entry show -spiffeID "spiffe://openshell.local/ns/openshell/sandbox/${SANDBOX_ID}/supervisor"
+  /opt/spire/bin/spire-server entry show \
+  -spiffeID "spiffe://openshell.local/openshell/sandbox/openshell.${SUPERVISOR_POD}.${SANDBOX_ID}"
 
 oc -n openshell get pod "$SUPERVISOR_POD" -o jsonpath='{.metadata.uid}{"\n"}'
 ```
 
-The upstream `ghcr.io/spiffe/spire-server` image is distroless with the binary at `/opt/spire/bin/spire-server`; adjust the path if your SPIRE install differs.
+`Found 0 entries` means the supervisor's labels do not match the `ClusterSPIFFEID` selector. The upstream `ghcr.io/spiffe/spire-server` image is distroless with the binary at `/opt/spire/bin/spire-server`; adjust the path if your SPIRE install differs.
 
 Do not patch CSI volumes into the `Sandbox` custom resource to work around a missing mount. OpenShell treats that as an unsupported external attachment and can reject the sandbox. Recreate the sandbox instead.
 
 ## Cleanup
 
 ```shell
+openshell sandbox delete spiffe-test
+
 helm uninstall spire -n spire
 helm uninstall spire-crds -n spire
 oc delete ns spire rhbk
+
+rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/openshell/gateways/openshift-demo"
 ```
 
-Remove the test sandbox and provider through the CLI. The `openshift-demo` registration and its CA file live under `${XDG_CONFIG_HOME:-$HOME/.config}/openshell/gateways/openshift-demo` on your machine; delete that directory when you are done with it. Leave the Agent Sandbox operator and its CRDs alone.
-
-## References
-
-- [OpenShell access control](https://docs.nvidia.com/openshell/latest/kubernetes/access-control)
-- [OpenShell gateway authentication](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/authentication)
-- [OpenShell workspaces](https://docs.nvidia.com/openshell/latest/how-it-works/workspaces)
-- [Keycloak Server Administration Guide](https://www.keycloak.org/docs/latest/server_admin/)
-- [SPIFFE and SPIRE documentation](https://spiffe.io/docs/)
+The last line removes the local registration and its CA file. Leave the Agent Sandbox operator and its CRDs alone.

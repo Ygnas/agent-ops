@@ -22,7 +22,7 @@ Approve a Kata RuntimeClass for OpenShell workloads, inspect the guest VM and ve
 
 ### [Agent identity with OpenShell on OpenShift](guides/agent-identity-openshift.md)
 
-Continuation of the getting-started guide: OIDC login for humans and CI (Red Hat build of Keycloak as the example issuer) and SPIFFE/SPIRE workload identity for sandboxes.
+Continuation of the getting-started guide: OIDC login for users and CI (Red Hat build of Keycloak as the example issuer) and SPIFFE/SPIRE workload identity for sandboxes.
 
 ### [Use an RHOAI model from an OpenShell sandbox](guides/inference-routing-rhoai.md)
 
